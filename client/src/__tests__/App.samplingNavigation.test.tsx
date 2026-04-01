@@ -21,7 +21,7 @@ type OnPendingRequestHandler = (
 
 type SamplingRequestMockProps = {
   request: { id: number };
-  onApprove: (id: number, result: CreateMessageResult) => void;
+  onApprove: (id: number) => void;
   onReject: (id: number) => void;
 };
 
@@ -86,18 +86,8 @@ jest.mock("../components/SamplingRequest", () => ({
   default: ({ request, onApprove, onReject }: SamplingRequestMockProps) => (
     <div data-testid="sampling-request">
       <div>sampling-request-{request.id}</div>
-      <button
-        type="button"
-        onClick={() =>
-          onApprove(request.id, {
-            model: "stub-model",
-            stopReason: "endTurn",
-            role: "assistant",
-            content: { type: "text", text: "" },
-          })
-        }
-      >
-        Approve
+      <button type="button" onClick={() => onApprove(request.id)}>
+        Allow
       </button>
       <button type="button" onClick={() => onReject(request.id)}>
         Reject
@@ -107,7 +97,34 @@ jest.mock("../components/SamplingRequest", () => ({
 }));
 
 // Mock fetch
-global.fetch = jest.fn().mockResolvedValue({ json: () => Promise.resolve({}) });
+global.fetch = jest.fn((input: string | URL | RequestInfo) => {
+  const url = String(input);
+
+  if (url.endsWith("/config")) {
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({}),
+    } as Response);
+  }
+
+  if (url.endsWith("/sampling/openai")) {
+    return Promise.resolve({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          model: "gpt-5.4",
+          stopReason: "endTurn",
+          role: "assistant",
+          content: { type: "text", text: "approved" },
+        }),
+    } as Response);
+  }
+
+  return Promise.resolve({
+    ok: true,
+    json: () => Promise.resolve({}),
+  } as Response);
+});
 
 jest.mock("../lib/hooks/useConnection", () => ({
   useConnection: jest.fn(),
@@ -182,10 +199,15 @@ describe("App - Sampling auto-navigation", () => {
       expect(screen.getByTestId("sampling-request")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByText("Approve"));
+    fireEvent.click(screen.getByText("Allow"));
 
     await waitFor(() => {
-      expect(resolve).toHaveBeenCalled();
+      expect(resolve).toHaveBeenCalledWith({
+        model: "gpt-5.4",
+        stopReason: "endTurn",
+        role: "assistant",
+        content: { type: "text", text: "approved" },
+      });
       expect(window.location.hash).toBe("#tools");
     });
   });

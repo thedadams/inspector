@@ -40,19 +40,9 @@ describe("Form to handle sampling response", () => {
       />,
     );
 
-    // Click the Approve button
-    fireEvent.click(screen.getByRole("button", { name: /approve/i }));
+    fireEvent.click(screen.getByRole("button", { name: /allow/i }));
 
-    // Assert that onApprove is called with the correct arguments
-    expect(mockOnApprove).toHaveBeenCalledWith(mockRequest.id, {
-      model: "stub-model",
-      stopReason: "endTurn",
-      role: "assistant",
-      content: {
-        type: "text",
-        text: "",
-      },
-    });
+    expect(mockOnApprove).toHaveBeenCalledWith(mockRequest.id);
   });
 
   it("should call onReject with correct request id when Reject button is clicked", () => {
@@ -64,10 +54,21 @@ describe("Form to handle sampling response", () => {
       />,
     );
 
-    // Click the Approve button
     fireEvent.click(screen.getByRole("button", { name: /Reject/i }));
 
-    // Assert that onApprove is called with the correct arguments
     expect(mockOnReject).toHaveBeenCalledWith(mockRequest.id);
+  });
+
+  it("should disable actions while approval is in progress", () => {
+    render(
+      <SamplingRequest
+        request={{ ...mockRequest, isApproving: true }}
+        onApprove={mockOnApprove}
+        onReject={mockOnReject}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: /Allowing/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Reject/i })).toBeDisabled();
   });
 });

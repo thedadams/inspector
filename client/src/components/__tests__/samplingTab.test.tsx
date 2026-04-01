@@ -21,7 +21,7 @@ describe("Sampling tab", () => {
     renderSamplingTab([]);
     expect(
       screen.getByText(
-        "When the server requests LLM sampling, requests will appear here for approval.",
+        "When the server requests LLM sampling, requests will appear here for approval and will be sent to OpenAI when allowed.",
       ),
     ).toBeTruthy();
     expect(screen.findByText("No pending requests")).toBeTruthy();

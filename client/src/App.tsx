@@ -3,6 +3,8 @@ import {
   CompatibilityCallToolResult,
   CompatibilityCallToolResultSchema,
   CreateMessageResult,
+  CreateMessageResultSchema,
+  CreateMessageResultWithToolsSchema,
   EmptyResultSchema,
   GetPromptResultSchema,
   ListPromptsResultSchema,
@@ -107,6 +109,11 @@ type PrefilledAppsToolCall = {
   toolName: string;
   params: Record<string, unknown>;
   result: CompatibilityCallToolResult;
+};
+
+type PendingSamplingRequestRecord = PendingRequest & {
+  resolve: (result: CreateMessageResult) => void;
+  reject: (error: Error) => void;
 };
 
 const hasAppResourceUri = (tool: Tool): boolean => {
@@ -244,12 +251,7 @@ const App = () => {
   });
 
   const [pendingSampleRequests, setPendingSampleRequests] = useState<
-    Array<
-      PendingRequest & {
-        resolve: (result: CreateMessageResult) => void;
-        reject: (error: Error) => void;
-      }
-    >
+    PendingSamplingRequestRecord[]
   >([]);
   const [pendingElicitationRequests, setPendingElicitationRequests] = useState<
     Array<
@@ -329,34 +331,6 @@ const App = () => {
   useEffect(() => {
     currentTabRef.current = activeTab;
   }, [activeTab]);
-
-  const navigateToOriginatingTab = (originatingTab?: string) => {
-    if (!originatingTab) return;
-
-    const validTabs = [
-      ...(serverCapabilities?.resources ? ["resources"] : []),
-      ...(serverCapabilities?.prompts ? ["prompts"] : []),
-      ...(serverCapabilities?.tools ? ["tools"] : []),
-      ...(serverCapabilities?.tasks ? ["tasks"] : []),
-      "apps",
-      "ping",
-      "sampling",
-      "elicitations",
-      "roots",
-      "auth",
-      "metadata",
-    ];
-
-    if (!validTabs.includes(originatingTab)) return;
-
-    setActiveTab(originatingTab);
-    window.location.hash = originatingTab;
-
-    setTimeout(() => {
-      setActiveTab(originatingTab);
-      window.location.hash = originatingTab;
-    }, 100);
-  };
 
   const { height: historyPaneHeight, handleDragStart } = useDraggablePane(300);
   const {
@@ -462,6 +436,37 @@ const App = () => {
     defaultLoggingLevel: logLevel,
     metadata,
   });
+
+  const navigateToOriginatingTab = useCallback(
+    (originatingTab?: string) => {
+      if (!originatingTab) return;
+
+      const validTabs = [
+        ...(serverCapabilities?.resources ? ["resources"] : []),
+        ...(serverCapabilities?.prompts ? ["prompts"] : []),
+        ...(serverCapabilities?.tools ? ["tools"] : []),
+        ...(serverCapabilities?.tasks ? ["tasks"] : []),
+        "apps",
+        "ping",
+        "sampling",
+        "elicitations",
+        "roots",
+        "auth",
+        "metadata",
+      ];
+
+      if (!validTabs.includes(originatingTab)) return;
+
+      setActiveTab(originatingTab);
+      window.location.hash = originatingTab;
+
+      setTimeout(() => {
+        setActiveTab(originatingTab);
+        window.location.hash = originatingTab;
+      }, 100);
+    },
+    [serverCapabilities],
+  );
 
   useEffect(() => {
     if (serverCapabilities) {
@@ -759,16 +764,101 @@ const App = () => {
     return () => window.removeEventListener("hashchange", handleHashChange);
   }, [activeTab]);
 
-  const handleApproveSampling = (id: number, result: CreateMessageResult) => {
-    setPendingSampleRequests((prev) => {
-      const request = prev.find((r) => r.id === id);
-      request?.resolve(result);
+  const requestOpenAISampling = useCallback(
+    async (
+      request: PendingRequest["request"],
+    ): Promise<CreateMessageResult> => {
+      const { token: proxyAuthToken, header: proxyAuthTokenHeader } =
+        getMCPProxyAuthToken(config);
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
 
-      navigateToOriginatingTab(request?.originatingTab);
+      if (proxyAuthToken) {
+        headers[proxyAuthTokenHeader] = `Bearer ${proxyAuthToken}`;
+      }
 
-      return prev.filter((r) => r.id !== id);
-    });
-  };
+      const response = await fetch(
+        `${getMCPProxyAddress(config)}/sampling/openai`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(request),
+        },
+      );
+
+      const data = (await response.json().catch(() => null)) as
+        | CreateMessageResult
+        | { error?: string }
+        | null;
+
+      if (!response.ok) {
+        const errorMessage =
+          data &&
+          typeof data === "object" &&
+          "error" in data &&
+          typeof data.error === "string"
+            ? data.error
+            : "Sampling request failed";
+        throw new Error(errorMessage);
+      }
+
+      const validationResult = CreateMessageResultSchema.safeParse(data);
+      if (validationResult.success) {
+        return validationResult.data;
+      }
+
+      const validationWithToolsResult =
+        CreateMessageResultWithToolsSchema.safeParse(data);
+      if (!validationWithToolsResult.success) {
+        throw new Error(
+          `Invalid sampling response: ${validationResult.error.message}; ${validationWithToolsResult.error.message}`,
+        );
+      }
+
+      return validationWithToolsResult.data as CreateMessageResult;
+    },
+    [config],
+  );
+
+  const handleApproveSampling = useCallback(
+    (id: number) => {
+      const requestToApprove = pendingSampleRequests.find((r) => r.id === id);
+
+      if (!requestToApprove) {
+        return;
+      }
+
+      setPendingSampleRequests((prev) => {
+        return prev.map((r) =>
+          r.id === id ? { ...r, isApproving: true, error: undefined } : r,
+        );
+      });
+
+      void requestOpenAISampling(requestToApprove.request)
+        .then((result) => {
+          setPendingSampleRequests((prev) => {
+            const request = prev.find((r) => r.id === id);
+            request?.resolve(result);
+
+            navigateToOriginatingTab(request?.originatingTab);
+
+            return prev.filter((r) => r.id !== id);
+          });
+        })
+        .catch((error: unknown) => {
+          const message =
+            error instanceof Error ? error.message : "Sampling request failed";
+
+          setPendingSampleRequests((prev) =>
+            prev.map((r) =>
+              r.id === id ? { ...r, isApproving: false, error: message } : r,
+            ),
+          );
+        });
+    },
+    [pendingSampleRequests, requestOpenAISampling, navigateToOriginatingTab],
+  );
 
   const handleRejectSampling = (id: number) => {
     setPendingSampleRequests((prev) => {

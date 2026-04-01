@@ -34,6 +34,322 @@ import { dirname, join } from "path";
 import { readFileSync } from "fs";
 
 const DEFAULT_MCP_PROXY_LISTEN_PORT = "6277";
+const DEFAULT_OPENAI_MODEL = "gpt-5.4";
+
+type SamplingMessageContentPart = {
+  type?: string;
+  text?: string;
+  data?: string;
+  mimeType?: string;
+};
+
+type SamplingMessage = {
+  role?: string;
+  content?: string | SamplingMessageContentPart | SamplingMessageContentPart[];
+};
+
+type SamplingToolUseContentPart = {
+  type: "tool_use";
+  id: string;
+  name: string;
+  input?: Record<string, unknown>;
+};
+
+type SamplingToolResultContentPart = {
+  type: "tool_result";
+  toolUseId: string;
+  content?: SamplingMessageContentPart[];
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+};
+
+type SamplingRequestBody = {
+  params?: {
+    systemPrompt?: string;
+    messages?: SamplingMessage[];
+    maxTokens?: number;
+    modelPreferences?: {
+      hints?: Array<{ name?: string }>;
+    };
+    temperature?: number;
+    stopSequences?: string[];
+    tools?: Array<{
+      name: string;
+      description?: string;
+      inputSchema?: Record<string, unknown>;
+    }>;
+    toolChoice?: {
+      mode?: "auto" | "required" | "none";
+    };
+  };
+};
+
+type OpenAIMessage = {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | null;
+  tool_calls?: Array<{
+    id: string;
+    type: "function";
+    function: {
+      name: string;
+      arguments: string;
+    };
+  }>;
+  tool_call_id?: string;
+};
+
+type OpenAIChatCompletionResponse = {
+  model?: string;
+  choices?: Array<{
+    finish_reason?: string | null;
+    message?: {
+      content?: string | null;
+      tool_calls?: Array<{
+        id?: string;
+        type?: string;
+        function?: {
+          name?: string;
+          arguments?: string;
+        };
+      }>;
+    };
+  }>;
+};
+
+type OpenAIChatCompletionRequest = {
+  model: string;
+  messages: OpenAIMessage[];
+  max_completion_tokens?: number;
+  temperature?: number;
+  stop?: string[];
+  tools?: Array<{
+    type: "function";
+    function: {
+      name: string;
+      description?: string;
+      parameters: Record<string, unknown>;
+    };
+  }>;
+  tool_choice?: "auto" | "required" | "none";
+};
+
+const normalizeBaseUrl = (baseUrl: string): string =>
+  baseUrl.replace(/\/+$/, "");
+
+const getSamplingText = (
+  content: SamplingMessage["content"],
+): string | undefined => {
+  if (typeof content === "string") {
+    return content;
+  }
+
+  if (Array.isArray(content)) {
+    return content
+      .flatMap((part) =>
+        part?.type === "text" && typeof part.text === "string"
+          ? [part.text]
+          : [],
+      )
+      .join("\n")
+      .trim();
+  }
+
+  if (content?.type === "text" && typeof content.text === "string") {
+    return content.text;
+  }
+
+  return undefined;
+};
+
+const toSamplingContentParts = (
+  content: SamplingMessage["content"],
+): Array<
+  | SamplingMessageContentPart
+  | SamplingToolUseContentPart
+  | SamplingToolResultContentPart
+> => {
+  if (!content) {
+    return [];
+  }
+
+  if (typeof content === "string") {
+    return [{ type: "text", text: content }];
+  }
+
+  return Array.isArray(content) ? content : [content];
+};
+
+const getTextFromContentParts = (
+  content: Array<SamplingMessageContentPart>,
+): string | undefined => {
+  const text = content
+    .flatMap((part) =>
+      part?.type === "text" && typeof part.text === "string" ? [part.text] : [],
+    )
+    .join("\n")
+    .trim();
+
+  return text || undefined;
+};
+
+const toOpenAIMessages = (request: SamplingRequestBody): OpenAIMessage[] => {
+  const messages: OpenAIMessage[] = [];
+
+  if (request.params?.systemPrompt) {
+    messages.push({
+      role: "system",
+      content: request.params.systemPrompt,
+    });
+  }
+
+  for (const message of request.params?.messages ?? []) {
+    const role = message.role;
+    if (role !== "user" && role !== "assistant") {
+      continue;
+    }
+
+    const contentParts = toSamplingContentParts(message.content);
+    const toolResultParts = contentParts.filter(
+      (part): part is SamplingToolResultContentPart =>
+        part.type === "tool_result",
+    );
+
+    if (toolResultParts.length > 0) {
+      for (const toolResult of toolResultParts) {
+        const toolContent = getTextFromContentParts(toolResult.content ?? []);
+        const structuredContent = toolResult.structuredContent
+          ? JSON.stringify(toolResult.structuredContent)
+          : undefined;
+        const content = toolResult.isError
+          ? `Tool error: ${toolContent ?? structuredContent ?? "Unknown tool error"}`
+          : (toolContent ??
+            structuredContent ??
+            "Tool call completed with no text output.");
+
+        messages.push({
+          role: "tool",
+          tool_call_id: toolResult.toolUseId,
+          content,
+        });
+      }
+      continue;
+    }
+
+    const toolUseParts = contentParts.filter(
+      (part): part is SamplingToolUseContentPart => part.type === "tool_use",
+    );
+    const textContent = getTextFromContentParts(
+      contentParts.filter(
+        (part): part is SamplingMessageContentPart => part.type === "text",
+      ),
+    );
+
+    if (toolUseParts.length > 0) {
+      messages.push({
+        role: "assistant",
+        content: textContent ?? null,
+        tool_calls: toolUseParts.map((toolUse) => ({
+          id: toolUse.id,
+          type: "function",
+          function: {
+            name: toolUse.name,
+            arguments: JSON.stringify(toolUse.input ?? {}),
+          },
+        })),
+      });
+      continue;
+    }
+
+    if (!textContent) {
+      continue;
+    }
+
+    messages.push({ role, content: textContent });
+  }
+
+  return messages;
+};
+
+const getSamplingModel = (request: SamplingRequestBody): string => {
+  return (
+    request.params?.modelPreferences?.hints?.find((hint) => hint.name)?.name ??
+    DEFAULT_OPENAI_MODEL
+  );
+};
+
+const mapFinishReason = (finishReason?: string | null): string => {
+  if (finishReason === "length") {
+    return "maxTokens";
+  }
+
+  if (finishReason === "tool_calls") {
+    return "toolUse";
+  }
+
+  return "endTurn";
+};
+
+const toOpenAITools = (request: SamplingRequestBody) => {
+  return request.params?.tools?.map((tool) => ({
+    type: "function" as const,
+    function: {
+      name: tool.name,
+      ...(tool.description ? { description: tool.description } : {}),
+      parameters: tool.inputSchema ?? { type: "object", properties: {} },
+    },
+  }));
+};
+
+const toOpenAIToolChoice = (request: SamplingRequestBody) => {
+  const mode = request.params?.toolChoice?.mode;
+  if (mode === "auto" || mode === "required" || mode === "none") {
+    return mode;
+  }
+
+  return undefined;
+};
+
+const parseToolArguments = (rawArguments?: string): Record<string, unknown> => {
+  if (!rawArguments) {
+    return {};
+  }
+
+  try {
+    const parsed = JSON.parse(rawArguments);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Fall back to returning the raw arguments in a stable object.
+  }
+
+  return { raw: rawArguments };
+};
+
+const createSamplingResponse = (
+  model: string,
+  content:
+    | { type: "text"; text: string }
+    | Array<
+        | { type: "text"; text: string }
+        | {
+            type: "tool_use";
+            id: string;
+            name: string;
+            input: Record<string, unknown>;
+          }
+      >,
+  stopReason: string,
+) => ({
+  model,
+  role: "assistant" as const,
+  content,
+  message: {
+    role: "assistant" as const,
+    content,
+  },
+  stopReason,
+});
 
 const sandboxRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
@@ -780,6 +1096,147 @@ app.get("/health", (req, res) => {
     status: "ok",
   });
 });
+
+app.post(
+  "/sampling/openai",
+  originValidationMiddleware,
+  authMiddleware,
+  express.json({ limit: "2mb" }),
+  async (req, res) => {
+    try {
+      const baseUrl = process.env.OPENAI_BASE_URL;
+      const apiKey = process.env.OPENAI_API_KEY;
+
+      if (!baseUrl || !apiKey) {
+        res.status(500).json({
+          error:
+            "OPENAI_BASE_URL and OPENAI_API_KEY must be set to approve sampling requests",
+        });
+        return;
+      }
+
+      const request = (req.body ?? {}) as SamplingRequestBody;
+      const messages = toOpenAIMessages(request);
+
+      if (messages.length === 0) {
+        res.status(400).json({
+          error: "Sampling request did not include any text messages to send",
+        });
+        return;
+      }
+
+      const model = getSamplingModel(request);
+      const openAITools = toOpenAITools(request);
+      const openAIToolChoice = toOpenAIToolChoice(request);
+      const openAIRequest: OpenAIChatCompletionRequest = {
+        model,
+        messages,
+        ...(typeof request.params?.maxTokens === "number"
+          ? { max_completion_tokens: request.params.maxTokens }
+          : {}),
+        ...(typeof request.params?.temperature === "number"
+          ? { temperature: request.params.temperature }
+          : {}),
+        ...(request.params?.stopSequences?.length
+          ? { stop: request.params.stopSequences }
+          : {}),
+        ...(openAITools?.length ? { tools: openAITools } : {}),
+        ...(openAIToolChoice ? { tool_choice: openAIToolChoice } : {}),
+      };
+
+      const response = await fetch(
+        `${normalizeBaseUrl(baseUrl)}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(openAIRequest),
+        },
+      );
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        res.status(response.status).json({
+          error: errorText || "OpenAI request failed",
+        });
+        return;
+      }
+
+      const data = (await response.json()) as OpenAIChatCompletionResponse;
+      const choice = data.choices?.[0];
+      const text = choice?.message?.content?.trim();
+      const toolCalls = choice?.message?.tool_calls?.filter(
+        (toolCall) =>
+          toolCall.type === "function" &&
+          typeof toolCall.id === "string" &&
+          typeof toolCall.function?.name === "string",
+      );
+
+      if (toolCalls?.length) {
+        const content = [] as Array<
+          | { type: "text"; text: string }
+          | {
+              type: "tool_use";
+              id: string;
+              name: string;
+              input: Record<string, unknown>;
+            }
+        >;
+
+        if (text) {
+          content.push({ type: "text", text });
+        }
+
+        for (const toolCall of toolCalls) {
+          const toolCallId = toolCall.id;
+          const toolName = toolCall.function?.name;
+
+          if (!toolCallId || !toolName) {
+            continue;
+          }
+
+          content.push({
+            type: "tool_use",
+            id: toolCallId,
+            name: toolName,
+            input: parseToolArguments(toolCall.function?.arguments),
+          });
+        }
+
+        res.json(
+          createSamplingResponse(data.model ?? model, content, "toolUse"),
+        );
+        return;
+      }
+
+      if (!text) {
+        res.status(502).json({
+          error: "OpenAI response did not contain assistant text",
+        });
+        return;
+      }
+
+      res.json(
+        createSamplingResponse(
+          data.model ?? model,
+          {
+            type: "text",
+            text,
+          },
+          mapFinishReason(choice?.finish_reason),
+        ),
+      );
+    } catch (error) {
+      console.error("Error in /sampling/openai route:", error);
+      res.status(500).json({
+        error:
+          error instanceof Error ? error.message : "Sampling request failed",
+      });
+    }
+  },
+);
 
 app.get("/config", originValidationMiddleware, authMiddleware, (req, res) => {
   try {

@@ -1,20 +1,19 @@
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { TabsContent } from "@/components/ui/tabs";
-import {
-  CreateMessageRequest,
-  CreateMessageResult,
-} from "@modelcontextprotocol/sdk/types.js";
+import { CreateMessageRequest } from "@modelcontextprotocol/sdk/types.js";
 import SamplingRequest from "./SamplingRequest";
 
 export type PendingRequest = {
   id: number;
   request: CreateMessageRequest;
   originatingTab?: string;
+  isApproving?: boolean;
+  error?: string;
 };
 
 export type Props = {
   pendingRequests: PendingRequest[];
-  onApprove: (id: number, result: CreateMessageResult) => void;
+  onApprove: (id: number) => void;
   onReject: (id: number) => void;
 };
 
@@ -25,7 +24,7 @@ const SamplingTab = ({ pendingRequests, onApprove, onReject }: Props) => {
         <Alert>
           <AlertDescription>
             When the server requests LLM sampling, requests will appear here for
-            approval.
+            approval and will be sent to OpenAI when allowed.
           </AlertDescription>
         </Alert>
         <div className="mt-4 space-y-4">
